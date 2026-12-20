@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-USER_AGENT = "DuxArt/0.1 (+https://github.com/jeffrto/DuxArt)"
+USER_AGENT = "DuxArt/0.2 (+https://github.com/jeffrto/DuxArt)"
 HTTP_TIMEOUT = 10
 MAX_CANDIDATES = 8
 DEEZER_MAX = 1200
