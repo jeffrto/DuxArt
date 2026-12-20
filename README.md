@@ -7,7 +7,9 @@ in Chrome publishes a 120–150 px thumbnail over MPRIS, and the Bento player,
 the dash overview card, the bar and the media OSD all scale it up. DuxArt looks up the
 same cover at 1200 × 1200 (or larger) and gives that to the shell instead.
 
-![Before and after](assets/screenshot.png)
+| Before | After |
+| --- | --- |
+| ![Chrome's 120 px cover](assets/before.png) | ![The same cover from iTunes at 1200 px](assets/after.png) |
 
 ## How it works
 
