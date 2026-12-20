@@ -27,7 +27,7 @@ import urllib.request
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
-USER_AGENT = "DuxArt/0.2 (+https://github.com/jeffrto/DuxArt)"
+USER_AGENT = "DuxArt/0.3 (+https://github.com/jeffrto/DuxArt)"
 HTTP_TIMEOUT = 10
 MAX_CANDIDATES = 16
 DEEZER_MAX = 1200
@@ -35,7 +35,7 @@ DEEZER_MAX = 1200
 THRESHOLD = 0.14
 MISS_TTL = 7 * 86400
 # Bumped when the search improves, so tracks that missed before are tried again.
-SEARCH_VERSION = 2
+SEARCH_VERSION = 3
 PRUNE_AGE = 30 * 86400
 
 
@@ -141,6 +141,58 @@ def _deezer(endpoint, query):
             "art": art,
         })
     return found
+
+
+# YouTube Music has no public API. This is the request its own web page sends;
+# it may stop working at any time, so it is only tried after iTunes and Deezer.
+YTMUSIC_SEARCH = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
+YTMUSIC_CLIENT = {"clientName": "WEB_REMIX", "clientVersion": "1.20241211.01.00", "hl": "en"}
+
+
+# Google image URLs end in "=<options>": any size (capped at the original), and
+# PNG with "-rp".
+def ytmusic_art(url, options):
+    return url.split("=")[0] + "=" + options
+
+
+def _ytmusic_items(node, found):
+    if isinstance(node, dict):
+        thumbs = (((node.get("thumbnail") or {}).get("musicThumbnailRenderer") or {})
+                  .get("thumbnail") or {}).get("thumbnails")
+        if thumbs and "googleusercontent.com/" in thumbs[-1]["url"]:
+            columns = [c.get("musicResponsiveListItemFlexColumnRenderer", {}).get("text", {})
+                       for c in node.get("flexColumns", [])] or [node.get("title", {})]
+            texts = ["".join(r.get("text", "") for r in c.get("runs", [])) for c in columns]
+            found.append({
+                "source": "ytmusic",
+                "artist": "",
+                "title": texts[0],
+                "album": " ".join(texts[1:2]),
+                "small": ytmusic_art(thumbs[-1]["url"], "w64-h64-l90-rp"),
+                "art": thumbs[-1]["url"],
+            })
+        for value in node.values():
+            _ytmusic_items(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _ytmusic_items(value, found)
+    return found
+
+
+def ytmusic_candidates(artist, title, album):
+    body = {"context": {"client": YTMUSIC_CLIENT}, "query": " ".join(filter(None, (title, artist, album)))}
+    req = urllib.request.Request(YTMUSIC_SEARCH, data=json.dumps(body).encode(), headers={
+        "User-Agent": USER_AGENT, "Content-Type": "application/json", "Origin": "https://music.youtube.com"})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            found = _ytmusic_items(json.loads(resp.read().decode("utf-8")), [])
+    except Exception as e:
+        print("ytmusic: %s" % e, file=sys.stderr)
+        return []
+    unique = {}
+    for c in found:
+        unique.setdefault(c["small"], c)
+    return list(unique.values())[:MAX_CANDIDATES]
 
 
 def find_candidates(artist, title, album):
@@ -278,6 +330,8 @@ def difference(a, b):
 
 
 def full_size_url(candidate, size):
+    if candidate["source"] == "ytmusic":
+        return ytmusic_art(candidate["art"], "w%d-h%d-l90-rj" % (size, size))
     if candidate["source"] == "itunes":
         return apple_art(candidate["art"], "%dx%dbb.jpg" % (size, size))
     size = min(size, DEEZER_MAX)
@@ -373,6 +427,10 @@ def lookup(args):
 
     candidates = find_candidates(args.artist, args.title, args.album)
     best = best_match(thumb, candidates)
+    if not best or best["difference"] >= args.threshold:
+        extra = ytmusic_candidates(args.artist, args.title, args.album)
+        best = min(filter(None, (best, best_match(thumb, extra))), key=lambda c: c["difference"], default=None)
+        candidates += extra
     tried = [{k: c.get(k) for k in ("source", "album", "difference")} for c in candidates]
     if best and best["difference"] < args.threshold:
         write_atomic(art_path, http_get(full_size_url(best, args.size)))
@@ -401,7 +459,7 @@ def cmd_compare(args):
 
 
 def cmd_search(args):
-    for c in find_candidates(args.artist, args.title, args.album):
+    for c in find_candidates(args.artist, args.title, args.album) + ytmusic_candidates(args.artist, args.title, args.album):
         print(json.dumps(c, ensure_ascii=False))
 
 

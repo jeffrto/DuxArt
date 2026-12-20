@@ -13,6 +13,8 @@ same cover at 1200 × 1200 (or larger) and gives that to the shell instead.
 
 1. When the shell publishes a cover smaller than 400 px, DuxArt searches iTunes
    and Deezer by artist and title, and by album when the player sends one.
+   If neither has the cover, it searches YouTube Music itself, which has the
+   reissues and label uploads the other two lack.
 2. Each result's cover is compared, pixel by pixel at 32 × 32, with the
    thumbnail the player sent. It only counts as a match if they are nearly the
    same image, so a different recording or edition with the same title is
@@ -39,7 +41,8 @@ dms plugins install duxArt
 ## Settings
 
 - **Cover resolution:** 1200 × 1200, 3000 × 3000, or the largest available
-  (up to 4000 × 4000 on iTunes; Deezer stops at 1200 × 1200).
+  (up to 4000 × 4000 on iTunes; Deezer stops at 1200 × 1200; YouTube Music
+  gives what it has, often 1200 to 1500).
 - **Replace covers smaller than:** players that already send a larger cover are
   left alone.
 
@@ -54,6 +57,9 @@ use. Tracks with no match are not searched again for 7 days.
 
 - The comparison needs the player's cover as a PNG, which is what Chrome sends.
   Small covers in other formats are left as they are.
+- YouTube Music has no public API. DuxArt sends the same search request as its
+  web page; if YouTube changes it, that source stops finding covers and iTunes
+  and Deezer keep working.
 - DuxArt hands the cover to the shell through an internal function of
   `TrackArtService`, since there is no plugin API for it yet. If a DuxShell
   update changes it, DuxArt stops replacing covers and logs a warning; nothing
