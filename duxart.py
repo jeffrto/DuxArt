@@ -11,6 +11,7 @@ lookup prints one JSON object: status is "found" or "cached" (with "path"),
 "large", "miss", "unsupported" or "error".
 """
 import argparse
+import glob
 import hashlib
 import json
 import locale
@@ -406,22 +407,25 @@ def lookup(args):
         return {"status": "unsupported", "reason": str(e)}
 
     os.makedirs(args.cache, exist_ok=True)
+    # One track name can have several covers (album, deluxe, single), so files are
+    # named by cover: <cover>-<size>.jpg, and <track>-<cover>.png is the small
+    # cover that matched, re-checked against the thumbnail before reuse.
     key = hashlib.sha1(("%s\n%s" % (normalize(args.artist), normalize(args.title))).encode()).hexdigest()[:16]
-    art_path = os.path.join(args.cache, "%s-%d.jpg" % (key, args.size))
-    ref_path = os.path.join(args.cache, "%s.png" % key)
     miss_path = os.path.join(args.cache, "%s-%s.v%d.miss" % (key, thumb_sha, SEARCH_VERSION))
 
-    # The reference is the small cover that won last time; re-checking it keeps a
-    # same-named track with a different cover (single vs album) from reusing it.
-    if os.path.exists(art_path) and os.path.exists(ref_path):
-        try:
-            d = difference(thumb, fingerprint(ref_path))
-        except (OSError, UnsupportedImage, zlib.error):
-            d = 1.0
-        if d < args.threshold:
-            os.utime(art_path)
-            os.utime(ref_path)
-            return {"status": "cached", "path": art_path, "difference": round(d, 4)}
+    cached = []
+    for ref in glob.glob(os.path.join(args.cache, "%s-*.png" % key)):
+        art = os.path.join(args.cache, "%s-%d.jpg" % (ref[:-4].rsplit("-", 1)[1], args.size))
+        if os.path.exists(art):
+            try:
+                cached.append((difference(thumb, fingerprint(ref)), ref, art))
+            except (OSError, UnsupportedImage, zlib.error):
+                pass
+    if cached and min(cached)[0] < args.threshold:
+        d, ref, art = min(cached)
+        os.utime(art)
+        os.utime(ref)
+        return {"status": "cached", "path": art, "difference": round(d, 4)}
     if os.path.exists(miss_path) and time.time() - os.path.getmtime(miss_path) < MISS_TTL:
         return {"status": "miss", "cached": True}
 
@@ -433,8 +437,10 @@ def lookup(args):
         candidates += extra
     tried = [{k: c.get(k) for k in ("source", "album", "difference")} for c in candidates]
     if best and best["difference"] < args.threshold:
+        cover = hashlib.sha1(best["art"].encode()).hexdigest()[:16]
+        art_path = os.path.join(args.cache, "%s-%d.jpg" % (cover, args.size))
         write_atomic(art_path, http_get(full_size_url(best, args.size)))
-        write_atomic(ref_path, best["small_png"])
+        write_atomic(os.path.join(args.cache, "%s-%s.png" % (key, cover)), best["small_png"])
         prune(args.cache)
         return {"status": "found", "path": art_path, "source": best["source"],
                 "album": best["album"], "difference": best["difference"], "tried": tried}

@@ -14,7 +14,7 @@ PluginComponent {
     readonly property string _script: Paths.strip(Qt.resolvedUrl("duxart.py"))
     readonly property string _cacheDir: Paths.strip(Paths.cache) + "/duxart"
 
-    // track key -> file url of the high-resolution cover
+    // track key + low-res url -> file url of the high-resolution cover
     property var _found: ({})
     // track key -> url DuxArt published, so its own publish is not handled again
     property var _delivered: ({})
@@ -28,8 +28,10 @@ PluginComponent {
 
     Connections {
         target: TrackArtService
+        // artworkChanged fires inside TrackArtService._publish, which clears its
+        // pending candidate right after; a cover committed from here would be lost.
         function onArtworkChanged() {
-            root._onArtwork();
+            Qt.callLater(root._onArtwork);
         }
     }
 
@@ -42,13 +44,15 @@ PluginComponent {
         const art = TrackArtService.artwork;
         if (!art.url || !art.key || _delivered[art.key] === art.url)
             return;
-        if (_found[art.key]) {
-            _deliver(art.key, _found[art.key], art.source);
+        // Chrome keeps one trackid per tab, so the same title can come back with
+        // another cover; the low-res url is part of the key for that reason.
+        const attempt = art.key + "\n" + art.url;
+        if (_found[attempt]) {
+            _deliver(art.key, _found[attempt], art.source);
             return;
         }
         const side = TrackArtService.resolvedArtSide;
         // side is 0 when the shell could not read it (not a png); the script decides then.
-        const attempt = art.key + "\n" + art.url;
         if (side >= minSide || _missed[attempt] || _running[attempt])
             return;
         const player = MprisController.activePlayer;
@@ -99,7 +103,7 @@ PluginComponent {
                 return;
             }
             const url = "file://" + result.path;
-            _found[req.key] = url;
+            _found[req.attempt] = url;
             if (TrackArtService.artwork.key === req.key)
                 _deliver(req.key, url, TrackArtService.artwork.source);
         }, 0, 60000, root);
