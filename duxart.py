@@ -36,7 +36,7 @@ DEEZER_MAX = 1200
 THRESHOLD = 0.14
 MISS_TTL = 7 * 86400
 # Bumped when the search improves, so tracks that missed before are tried again.
-SEARCH_VERSION = 3
+SEARCH_VERSION = 4
 PRUNE_AGE = 30 * 86400
 
 
@@ -205,12 +205,19 @@ def ytmusic_song(artist, title):
     Used for music videos, whose thumbnail is a frame no cover can match: YouTube
     Music ranks the song the video belongs to first.
     """
-    for c in ytmusic_candidates(artist, title, "", YTMUSIC_SONGS):
-        # Song rows read "<artist> • <album> • <duration>".
-        parts = c["album"].split(" • ")
-        if title_matches(c["title"], title) and artist_matches(parts[0], artist):
-            c["album"] = parts[1] if len(parts) > 2 else ""
-            return c
+    # Uploads by fans put the real names in the title: "Artist - Title", with the
+    # channel as the artist.
+    names = [(artist, title)]
+    if " - " in title:
+        names.insert(0, tuple(title.split(" - ", 1)))
+    songs = ytmusic_candidates(names[0][0], normalize(names[0][1]), "", YTMUSIC_SONGS)
+    for a, t in names:
+        for c in songs:
+            # Song rows read "<artist> • <album> • <duration>".
+            parts = c["album"].split(" • ")
+            if title_matches(c["title"], t) and artist_matches(parts[0], a):
+                c["album"] = parts[1] if len(parts) > 2 else ""
+                return c
     return None
 
 
