@@ -22,8 +22,11 @@ same cover at 1200 × 1200 (or larger) and gives that to the shell instead.
 3. The matching cover is downloaded, cached, and handed to the shell, which
    also recomputes its media colors from it.
 
-If nothing matches, the original cover stays. Music videos on YouTube Music,
-whose thumbnail is a video frame, keep their thumbnail for that reason.
+If nothing matches, the original cover stays.
+
+Music videos are the exception: their thumbnail is wide and no cover looks like
+it, so DuxArt shows the cover of the song YouTube Music lists under the same
+title and artist. That cover is chosen by name, not checked against the image.
 
 ## Requirements
 

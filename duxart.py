@@ -28,7 +28,7 @@ import urllib.request
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
-USER_AGENT = "DuxArt/0.3 (+https://github.com/jeffrto/DuxArt)"
+USER_AGENT = "DuxArt/0.4 (+https://github.com/jeffrto/DuxArt)"
 HTTP_TIMEOUT = 10
 MAX_CANDIDATES = 16
 DEEZER_MAX = 1200
@@ -148,6 +148,7 @@ def _deezer(endpoint, query):
 # it may stop working at any time, so it is only tried after iTunes and Deezer.
 YTMUSIC_SEARCH = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
 YTMUSIC_CLIENT = {"clientName": "WEB_REMIX", "clientVersion": "1.20241211.01.00", "hl": "en"}
+YTMUSIC_SONGS = "EgWKAQIIAWoMEA4QChADEAQQCRAF"
 
 
 # Google image URLs end in "=<options>": any size (capped at the original), and
@@ -180,8 +181,10 @@ def _ytmusic_items(node, found):
     return found
 
 
-def ytmusic_candidates(artist, title, album):
+def ytmusic_candidates(artist, title, album, params=None):
     body = {"context": {"client": YTMUSIC_CLIENT}, "query": " ".join(filter(None, (title, artist, album)))}
+    if params:
+        body["params"] = params
     req = urllib.request.Request(YTMUSIC_SEARCH, data=json.dumps(body).encode(), headers={
         "User-Agent": USER_AGENT, "Content-Type": "application/json", "Origin": "https://music.youtube.com"})
     try:
@@ -194,6 +197,21 @@ def ytmusic_candidates(artist, title, album):
     for c in found:
         unique.setdefault(c["small"], c)
     return list(unique.values())[:MAX_CANDIDATES]
+
+
+def ytmusic_song(artist, title):
+    """The first song YouTube Music lists under this title and artist, or None.
+
+    Used for music videos, whose thumbnail is a frame no cover can match: YouTube
+    Music ranks the song the video belongs to first.
+    """
+    for c in ytmusic_candidates(artist, title, "", YTMUSIC_SONGS):
+        # Song rows read "<artist> • <album> • <duration>".
+        parts = c["album"].split(" • ")
+        if title_matches(c["title"], title) and artist_matches(parts[0], artist):
+            c["album"] = parts[1] if len(parts) > 2 else ""
+            return c
+    return None
 
 
 def find_candidates(artist, title, album):
@@ -379,6 +397,12 @@ def best_match(thumb, candidates):
     return min(scored, key=lambda c: c["difference"], default=None)
 
 
+def png_size(path):
+    with open(path, "rb") as f:
+        data = f.read(24)
+    return struct.unpack(">II", data[16:24]) if data[:8] == b"\x89PNG\r\n\x1a\n" else (0, 0)
+
+
 def image_side(path):
     """Largest side of a png or jpeg, from its header; 0 if unknown."""
     with open(path, "rb") as f:
@@ -401,8 +425,10 @@ def lookup(args):
         if image_side(args.thumb) >= args.min_side:
             return {"status": "large"}
         with open(args.thumb, "rb") as f:
-            thumb_sha = hashlib.sha1(f.read()).hexdigest()[:12]
+            thumb_png = f.read()
+        thumb_sha = hashlib.sha1(thumb_png).hexdigest()[:12]
         thumb = fingerprint(args.thumb)
+        width, height = png_size(args.thumb)
     except (OSError, UnsupportedImage, zlib.error) as e:
         return {"status": "unsupported", "reason": str(e)}
 
@@ -428,6 +454,23 @@ def lookup(args):
         return {"status": "cached", "path": art, "difference": round(d, 4)}
     if os.path.exists(miss_path) and time.time() - os.path.getmtime(miss_path) < MISS_TTL:
         return {"status": "miss", "cached": True}
+
+    # A wide thumbnail is a video frame (a music video): no cover looks like it, so
+    # the cover is taken by name instead, and the frame itself is kept as the
+    # reference that brings this cover back from the cache.
+    if width > height * 1.2:
+        song = ytmusic_song(args.artist, args.title)
+        if song:
+            cover = hashlib.sha1(song["art"].encode()).hexdigest()[:16]
+            art_path = os.path.join(args.cache, "%s-%d.jpg" % (cover, args.size))
+            write_atomic(art_path, http_get(full_size_url(song, args.size)))
+            write_atomic(os.path.join(args.cache, "%s-%s.png" % (key, cover)), thumb_png)
+            prune(args.cache)
+            return {"status": "found", "path": art_path, "source": song["source"],
+                    "album": song["album"], "by_name": True}
+        open(miss_path, "w").close()
+        prune(args.cache)
+        return {"status": "miss", "reason": "music video, no song by this name"}
 
     candidates = find_candidates(args.artist, args.title, args.album)
     best = best_match(thumb, candidates)

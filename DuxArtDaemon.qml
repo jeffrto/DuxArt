@@ -95,7 +95,7 @@ PluginComponent {
             }
             if (result.status === "large")
                 return;
-            log.info(result.status, req.title, "-", req.artist, JSON.stringify(result.tried ?? result.difference ?? result.reason ?? ""));
+            log.info(result.status, req.title, "-", req.artist, JSON.stringify(result.tried ?? result.difference ?? result.reason ?? result.album ?? ""));
             _report(req, result);
             if (result.status !== "found" && result.status !== "cached") {
                 if (result.status !== "error")
@@ -111,7 +111,7 @@ PluginComponent {
 
     function _report(req, result) {
         const labels = {
-            found: I18n.trFor("duxArt", "high-resolution cover found (%1)").arg(result.source),
+            found: result.by_name ? I18n.trFor("duxArt", "music video: cover of the song by this name (%1)").arg(result.source) : I18n.trFor("duxArt", "high-resolution cover found (%1)").arg(result.source),
             cached: I18n.trFor("duxArt", "high-resolution cover from cache"),
             miss: I18n.trFor("duxArt", "no matching cover found, kept the original"),
             unsupported: I18n.trFor("duxArt", "the player's cover is not a PNG, kept the original"),
