@@ -23,6 +23,8 @@ PluginComponent {
     property var _pending: null
     property int _serial: 0
 
+    onSizeChanged: _found = {}
+
     Connections {
         target: TrackArtService
         function onArtworkChanged() {
@@ -72,7 +74,7 @@ PluginComponent {
     function _lookup(req) {
         if (!req || req.serial !== _serial || req.artist === "" || req.title === "")
             return;
-        const command = ["python3", _script, "lookup", "--thumb", Paths.strip(req.url), "--artist", req.artist, "--title", req.title, "--cache", _cacheDir, "--size", String(size)];
+        const command = ["python3", _script, "lookup", "--thumb", Paths.strip(req.url), "--artist", req.artist, "--title", req.title, "--cache", _cacheDir, "--size", String(size), "--min-side", String(minSide)];
         Proc.runCommand(null, command, (output, exitCode) => {
             let result;
             try {
@@ -81,7 +83,10 @@ PluginComponent {
                 log.warn("lookup failed, exit", exitCode, output);
                 return;
             }
+            if (result.status === "large")
+                return;
             log.info(result.status, req.title, "-", req.artist, JSON.stringify(result.tried ?? result.difference ?? result.reason ?? ""));
+            _report(req, result);
             if (result.status !== "found" && result.status !== "cached") {
                 if (result.status !== "error")
                     _missed[req.key + "\n" + req.url] = true;
@@ -92,6 +97,17 @@ PluginComponent {
             if (TrackArtService.artwork.key === req.key)
                 _deliver(req.key, url, TrackArtService.artwork.source);
         }, 0, 60000, root);
+    }
+
+    function _report(req, result) {
+        const labels = {
+            found: I18n.trFor("duxArt", "high-resolution cover found (%1)").arg(result.source),
+            cached: I18n.trFor("duxArt", "high-resolution cover from cache"),
+            miss: I18n.trFor("duxArt", "no matching cover found, kept the original"),
+            unsupported: I18n.trFor("duxArt", "the player's cover is not a PNG, kept the original"),
+            error: I18n.trFor("duxArt", "lookup failed: %1").arg(result.reason)
+        };
+        PluginService.setGlobalVar("duxArt", "lastResult", req.title + " — " + (labels[result.status] ?? result.status));
     }
 
     // _commit is TrackArtService internals, not plugin API: it re-checks that the

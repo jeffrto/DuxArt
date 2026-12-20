@@ -8,7 +8,7 @@ Standard library only, so the plugin needs nothing but python3.
     duxart.py compare REFERENCE.png IMAGE.png...
 
 lookup prints one JSON object: status is "found" or "cached" (with "path"),
-"miss" or "unsupported".
+"large", "miss", "unsupported" or "error".
 """
 import argparse
 import hashlib
@@ -306,8 +306,27 @@ def best_match(thumb, candidates):
     return best
 
 
+def image_side(path):
+    """Largest side of a png or jpeg, from its header; 0 if unknown."""
+    with open(path, "rb") as f:
+        data = f.read(65536)
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return max(struct.unpack(">II", data[16:24]))
+    pos = 2
+    while data[:2] == b"\xff\xd8" and pos + 9 < len(data):
+        if data[pos] != 0xFF:
+            break
+        marker, length = data[pos + 1], struct.unpack(">H", data[pos + 2:pos + 4])[0]
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            return max(struct.unpack(">HH", data[pos + 5:pos + 9]))
+        pos += 2 + length
+    return 0
+
+
 def lookup(args):
     try:
+        if image_side(args.thumb) >= args.min_side:
+            return {"status": "large"}
         with open(args.thumb, "rb") as f:
             thumb_sha = hashlib.sha1(f.read()).hexdigest()[:12]
         thumb = fingerprint(args.thumb)
@@ -381,6 +400,7 @@ def main():
     p.add_argument("--title", required=True)
     p.add_argument("--cache", required=True)
     p.add_argument("--size", type=int, default=1200)
+    p.add_argument("--min-side", type=int, default=400, help="leave covers at least this large alone")
     p.add_argument("--threshold", type=float, default=THRESHOLD)
     p.set_defaults(func=cmd_lookup)
     p = sub.add_parser("search")
