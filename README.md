@@ -12,7 +12,7 @@ same cover at 1200 × 1200 (or larger) and gives that to the shell instead.
 ## How it works
 
 1. When the shell publishes a cover smaller than 400 px, DuxArt searches iTunes
-   and then Deezer by artist and title.
+   and Deezer by artist and title, and by album when the player sends one.
 2. Each result's cover is compared, pixel by pixel at 32 × 32, with the
    thumbnail the player sent. It only counts as a match if they are nearly the
    same image, so a different recording or edition with the same title is

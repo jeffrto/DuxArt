@@ -18,8 +18,9 @@ PluginComponent {
     property var _found: ({})
     // track key -> url DuxArt published, so its own publish is not handled again
     property var _delivered: ({})
-    // track key + low-res url already looked up without success
+    // track key + low-res url already looked up without success, or being looked up
     property var _missed: ({})
+    property var _running: ({})
     property var _pending: null
     property int _serial: 0
 
@@ -47,7 +48,8 @@ PluginComponent {
         }
         const side = TrackArtService.resolvedArtSide;
         // side is 0 when the shell could not read it (not a png); the script decides then.
-        if (side >= minSide || _missed[art.key + "\n" + art.url])
+        const attempt = art.key + "\n" + art.url;
+        if (side >= minSide || _missed[attempt] || _running[attempt])
             return;
         const player = MprisController.activePlayer;
         if (!player || TrackArtService._trackKey(player) !== art.key)
@@ -55,11 +57,13 @@ PluginComponent {
         _serial++;
         _pending = {
             serial: _serial,
+            attempt: attempt,
             key: art.key,
             url: art.url,
             source: art.source,
             artist: player.trackArtist || "",
-            title: player.trackTitle || ""
+            title: player.trackTitle || "",
+            album: player.trackAlbum || ""
         };
         _lookupDelay.restart();
     }
@@ -67,15 +71,17 @@ PluginComponent {
     // Skipping through tracks would otherwise start one search per track.
     Timer {
         id: _lookupDelay
-        interval: 400
+        interval: 150
         onTriggered: root._lookup(root._pending)
     }
 
     function _lookup(req) {
         if (!req || req.serial !== _serial || req.artist === "" || req.title === "")
             return;
-        const command = ["python3", _script, "lookup", "--thumb", Paths.strip(req.url), "--artist", req.artist, "--title", req.title, "--cache", _cacheDir, "--size", String(size), "--min-side", String(minSide)];
+        _running[req.attempt] = true;
+        const command = ["python3", _script, "lookup", "--thumb", Paths.strip(req.url), "--artist", req.artist, "--title", req.title, "--album", req.album, "--cache", _cacheDir, "--size", String(size), "--min-side", String(minSide)];
         Proc.runCommand(null, command, (output, exitCode) => {
+            delete _running[req.attempt];
             let result;
             try {
                 result = JSON.parse(output);
@@ -89,7 +95,7 @@ PluginComponent {
             _report(req, result);
             if (result.status !== "found" && result.status !== "cached") {
                 if (result.status !== "error")
-                    _missed[req.key + "\n" + req.url] = true;
+                    _missed[req.attempt] = true;
                 return;
             }
             const url = "file://" + result.path;

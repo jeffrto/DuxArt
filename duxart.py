@@ -3,8 +3,8 @@
 
 Standard library only, so the plugin needs nothing but python3.
 
-    duxart.py lookup --thumb PNG --artist A --title T --cache DIR [--size N]
-    duxart.py search --artist A --title T
+    duxart.py lookup --thumb PNG --artist A --title T [--album B] --cache DIR [--size N]
+    duxart.py search --artist A --title T [--album B]
     duxart.py compare REFERENCE.png IMAGE.png...
 
 lookup prints one JSON object: status is "found" or "cached" (with "path"),
@@ -25,14 +25,17 @@ import unicodedata
 import urllib.parse
 import urllib.request
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 USER_AGENT = "DuxArt/0.2 (+https://github.com/jeffrto/DuxArt)"
 HTTP_TIMEOUT = 10
-MAX_CANDIDATES = 8
+MAX_CANDIDATES = 16
 DEEZER_MAX = 1200
-# First measurements: same cover ~0.07, other recordings of the same work >= 0.16.
-THRESHOLD = 0.12
+# Measured on 10 tracks: same cover 0.05-0.13, other covers >= 0.16.
+THRESHOLD = 0.14
 MISS_TTL = 7 * 86400
+# Bumped when the search improves, so tracks that missed before are tried again.
+SEARCH_VERSION = 2
 PRUNE_AGE = 30 * 86400
 
 
@@ -82,6 +85,8 @@ def storefronts():
 
 
 # Apple serves any size, and PNG on request, by rewriting the last path segment.
+# Candidates are fetched at 64 px and shrunk here, the same way as the player's
+# thumbnail; comparing against the server's own 32 px scaling adds noise.
 def apple_art(url, size):
     return re.sub(r"/[^/]+$", "/%s" % size, url)
 
@@ -92,74 +97,82 @@ def deezer_art(url, size):
     return re.sub(r"/\d+x\d+-[^/]+$", "/%s" % size, url)
 
 
-def search_itunes(artist, title):
-    main = (artist_names(artist)[:1] or [""])[0]
-    term = urllib.parse.quote(main + " " + normalize(title))
-    found = []
+def _itunes(entity, term):
     for country in storefronts():
-        url = "https://itunes.apple.com/search?media=music&entity=song&limit=10&country=%s&term=%s" % (country, term)
+        url = "https://itunes.apple.com/search?media=music&entity=%s&limit=10&country=%s&term=%s" % (
+            entity, country, urllib.parse.quote(term))
         try:
             results = http_json(url).get("results", [])
         except Exception as e:
-            print("itunes %s: %s" % (country, e), file=sys.stderr)
+            print("itunes %s %s: %s" % (entity, country, e), file=sys.stderr)
             continue
-        for r in results:
-            art = r.get("artworkUrl100")
-            if not art:
-                continue
-            found.append({
-                "source": "itunes",
-                "artist": r.get("artistName", ""),
-                "title": r.get("trackName", ""),
-                "album": r.get("collectionName", ""),
-                "small": apple_art(art, "32x32bb.png"),
-                "art": art,
-            })
-        if found:
-            break
-    return found
-
-
-def search_deezer(artist, title):
-    main = (artist_names(artist)[:1] or [""])[0]
-    queries = ['artist:"%s" track:"%s"' % (main, normalize(title)), "%s %s" % (main, normalize(title))]
-    for q in queries:
-        url = "https://api.deezer.com/search?limit=10&q=" + urllib.parse.quote(q)
-        try:
-            results = http_json(url).get("data", [])
-        except Exception as e:
-            print("deezer: %s" % e, file=sys.stderr)
-            return []
-        found = []
-        for r in results:
-            art = (r.get("album") or {}).get("cover_xl")
-            if not art:
-                continue
-            found.append({
-                "source": "deezer",
-                "artist": (r.get("artist") or {}).get("name", ""),
-                "title": r.get("title", ""),
-                "album": (r.get("album") or {}).get("title", ""),
-                "small": deezer_art(art, "32x32-000000-80-0-0.png"),
-                "art": art,
-            })
+        found = [{
+            "source": "itunes",
+            "artist": r.get("artistName", ""),
+            "title": r.get("trackName", ""),
+            "album": r.get("collectionName", ""),
+            "small": apple_art(r["artworkUrl100"], "64x64bb.png"),
+            "art": r["artworkUrl100"],
+        } for r in results if r.get("artworkUrl100")]
         if found:
             return found
     return []
 
 
-def pick_candidates(results, artist, title):
-    """Text only narrows the field; the image comparison decides."""
-    seen = set()
-    matching, rest = [], []
-    for c in results:
-        if c["small"] in seen:
+def _deezer(endpoint, query):
+    url = "https://api.deezer.com/%s?limit=10&q=%s" % (endpoint, urllib.parse.quote(query))
+    try:
+        results = http_json(url).get("data", [])
+    except Exception as e:
+        print("deezer %s: %s" % (endpoint, e), file=sys.stderr)
+        return []
+    found = []
+    for r in results:
+        album = r if endpoint == "search/album" else (r.get("album") or {})
+        art = album.get("cover_xl")
+        if not art:
             continue
-        seen.add(c["small"])
-        if title_matches(c["title"], title) and artist_matches(c["artist"], artist):
-            matching.append(c)
-        else:
-            rest.append(c)
+        found.append({
+            "source": "deezer",
+            "artist": (r.get("artist") or {}).get("name", ""),
+            "title": r.get("title", "") if album is not r else "",
+            "album": album.get("title", ""),
+            "small": deezer_art(art, "64x64-000000-80-0-0.png"),
+            "art": art,
+        })
+    return found
+
+
+def find_candidates(artist, title, album):
+    """Search by song and, when the player names it, by album; all at once.
+
+    Text only narrows the field; the image comparison decides. Album results are
+    not filtered by artist: compilations list "Various Artists".
+    """
+    main = (artist_names(artist)[:1] or [""])[0]
+    song = normalize(title)
+    searches = {
+        "itunes song": lambda: _itunes("song", main + " " + song),
+        "deezer song": lambda: (_deezer("search", 'artist:"%s" track:"%s"' % (main, song))
+                                or _deezer("search", main + " " + song)),
+    }
+    if normalize(album):
+        searches["itunes album"] = lambda: _itunes("album", main + " " + normalize(album))
+        searches["deezer album"] = lambda: _deezer("search/album", normalize(album))
+    with ThreadPoolExecutor(len(searches)) as pool:
+        results = dict(zip(searches, pool.map(lambda f: f(), searches.values())))
+
+    matching, rest, seen = [], [], set()
+    for kind, found in results.items():
+        for c in found:
+            if c["small"] in seen:
+                continue
+            seen.add(c["small"])
+            if kind.endswith("album"):
+                ok = title_matches(c["album"], album)
+            else:
+                ok = title_matches(c["title"], title) and artist_matches(c["artist"], artist)
+            (matching if ok else rest).append(c)
     return (matching or rest)[:MAX_CANDIDATES]
 
 
@@ -289,24 +302,26 @@ def prune(cache):
             os.unlink(entry.path)
 
 
-def best_match(thumb, candidates):
-    best, best_diff = None, 1.0
-    for c in candidates:
+def _score(thumb, candidate):
+    try:
+        small = http_get(candidate["small"])
+        fd, tmp = tempfile.mkstemp(suffix=".png")
+        with os.fdopen(fd, "wb") as f:
+            f.write(small)
         try:
-            small = http_get(c["small"])
-            fd, tmp = tempfile.mkstemp(suffix=".png")
-            with os.fdopen(fd, "wb") as f:
-                f.write(small)
-            try:
-                c["difference"] = round(difference(thumb, fingerprint(tmp)), 4)
-            finally:
-                os.unlink(tmp)
-        except (OSError, UnsupportedImage, zlib.error) as e:
-            print("candidate %s: %s" % (c["small"], e), file=sys.stderr)
-            continue
-        if c["difference"] < best_diff:
-            best, best_diff = dict(c, small_png=small), c["difference"]
-    return best
+            candidate["difference"] = round(difference(thumb, fingerprint(tmp)), 4)
+        finally:
+            os.unlink(tmp)
+        candidate["small_png"] = small
+    except (OSError, UnsupportedImage, zlib.error) as e:
+        print("candidate %s: %s" % (candidate["small"], e), file=sys.stderr)
+    return candidate
+
+
+def best_match(thumb, candidates):
+    with ThreadPoolExecutor(8) as pool:
+        scored = [c for c in pool.map(lambda c: _score(thumb, c), candidates) if "difference" in c]
+    return min(scored, key=lambda c: c["difference"], default=None)
 
 
 def image_side(path):
@@ -340,7 +355,7 @@ def lookup(args):
     key = hashlib.sha1(("%s\n%s" % (normalize(args.artist), normalize(args.title))).encode()).hexdigest()[:16]
     art_path = os.path.join(args.cache, "%s-%d.jpg" % (key, args.size))
     ref_path = os.path.join(args.cache, "%s.png" % key)
-    miss_path = os.path.join(args.cache, "%s-%s.miss" % (key, thumb_sha))
+    miss_path = os.path.join(args.cache, "%s-%s.v%d.miss" % (key, thumb_sha, SEARCH_VERSION))
 
     # The reference is the small cover that won last time; re-checking it keeps a
     # same-named track with a different cover (single vs album) from reusing it.
@@ -356,17 +371,15 @@ def lookup(args):
     if os.path.exists(miss_path) and time.time() - os.path.getmtime(miss_path) < MISS_TTL:
         return {"status": "miss", "cached": True}
 
-    tried = []
-    for search in (search_itunes, search_deezer):
-        candidates = pick_candidates(search(args.artist, args.title), args.artist, args.title)
-        best = best_match(thumb, candidates)
-        tried += [{k: c.get(k) for k in ("source", "album", "difference")} for c in candidates]
-        if best and best["difference"] < args.threshold:
-            write_atomic(art_path, http_get(full_size_url(best, args.size)))
-            write_atomic(ref_path, best["small_png"])
-            prune(args.cache)
-            return {"status": "found", "path": art_path, "source": best["source"],
-                    "album": best["album"], "difference": best["difference"], "tried": tried}
+    candidates = find_candidates(args.artist, args.title, args.album)
+    best = best_match(thumb, candidates)
+    tried = [{k: c.get(k) for k in ("source", "album", "difference")} for c in candidates]
+    if best and best["difference"] < args.threshold:
+        write_atomic(art_path, http_get(full_size_url(best, args.size)))
+        write_atomic(ref_path, best["small_png"])
+        prune(args.cache)
+        return {"status": "found", "path": art_path, "source": best["source"],
+                "album": best["album"], "difference": best["difference"], "tried": tried}
 
     open(miss_path, "w").close()
     prune(args.cache)
@@ -388,10 +401,8 @@ def cmd_compare(args):
 
 
 def cmd_search(args):
-    for search in (search_itunes, search_deezer):
-        candidates = pick_candidates(search(args.artist, args.title), args.artist, args.title)
-        for c in candidates:
-            print(json.dumps(c, ensure_ascii=False))
+    for c in find_candidates(args.artist, args.title, args.album):
+        print(json.dumps(c, ensure_ascii=False))
 
 
 def main():
@@ -401,6 +412,7 @@ def main():
     p.add_argument("--thumb", required=True, help="the cover the player published (png)")
     p.add_argument("--artist", required=True)
     p.add_argument("--title", required=True)
+    p.add_argument("--album", default="")
     p.add_argument("--cache", required=True)
     p.add_argument("--size", type=int, default=1200)
     p.add_argument("--min-side", type=int, default=400, help="leave covers at least this large alone")
@@ -409,6 +421,7 @@ def main():
     p = sub.add_parser("search")
     p.add_argument("--artist", required=True)
     p.add_argument("--title", required=True)
+    p.add_argument("--album", default="")
     p.set_defaults(func=cmd_search)
     p = sub.add_parser("compare", help="difference between a reference png and others")
     p.add_argument("reference")
