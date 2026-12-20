@@ -3,16 +3,24 @@
 
 Standard library only, so the plugin needs nothing but python3.
 
+    duxart.py lookup --thumb PNG --artist A --title T --cache DIR [--size N]
     duxart.py search --artist A --title T
     duxart.py compare REFERENCE.png IMAGE.png...
+
+lookup prints one JSON object: status is "found" or "cached" (with "path"),
+"miss" or "unsupported".
 """
 import argparse
+import hashlib
 import json
 import locale
 import math
+import os
 import re
 import struct
 import sys
+import tempfile
+import time
 import unicodedata
 import urllib.parse
 import urllib.request
@@ -21,6 +29,10 @@ import zlib
 USER_AGENT = "DuxArt/0.1 (+https://github.com/jeffrto/DuxArt)"
 HTTP_TIMEOUT = 10
 MAX_CANDIDATES = 8
+# Calibrated on real covers: same image ~0.07, other covers of the same work >= 0.16.
+THRESHOLD = 0.12
+MISS_TTL = 7 * 86400
+PRUNE_AGE = 30 * 86400
 
 
 def http_get(url):
@@ -250,6 +262,103 @@ def difference(a, b):
     return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)) / len(a)) / 255
 
 
+def full_size_url(candidate, size):
+    if candidate["source"] == "itunes":
+        return apple_art(candidate["art"], "%dx%dbb.jpg" % (size, size))
+    return deezer_art(candidate["art"], "%dx%d-000000-80-0-0.jpg" % (size, size))
+
+
+def write_atomic(path, data):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def prune(cache):
+    cutoff = time.time() - PRUNE_AGE
+    for entry in os.scandir(cache):
+        if entry.is_file() and entry.stat().st_mtime < cutoff:
+            os.unlink(entry.path)
+
+
+def best_match(thumb, candidates):
+    best, best_diff = None, 1.0
+    for c in candidates:
+        try:
+            small = http_get(c["small"])
+            fd, tmp = tempfile.mkstemp(suffix=".png")
+            with os.fdopen(fd, "wb") as f:
+                f.write(small)
+            try:
+                c["difference"] = round(difference(thumb, fingerprint(tmp)), 4)
+            finally:
+                os.unlink(tmp)
+        except (OSError, UnsupportedImage, zlib.error) as e:
+            print("candidate %s: %s" % (c["small"], e), file=sys.stderr)
+            continue
+        if c["difference"] < best_diff:
+            best, best_diff = dict(c, small_png=small), c["difference"]
+    return best
+
+
+def lookup(args):
+    try:
+        with open(args.thumb, "rb") as f:
+            thumb_sha = hashlib.sha1(f.read()).hexdigest()[:12]
+        thumb = fingerprint(args.thumb)
+    except (OSError, UnsupportedImage, zlib.error) as e:
+        return {"status": "unsupported", "reason": str(e)}
+
+    os.makedirs(args.cache, exist_ok=True)
+    key = hashlib.sha1(("%s\n%s" % (normalize(args.artist), normalize(args.title))).encode()).hexdigest()[:16]
+    art_path = os.path.join(args.cache, "%s-%d.jpg" % (key, args.size))
+    ref_path = os.path.join(args.cache, "%s.png" % key)
+    miss_path = os.path.join(args.cache, "%s-%s.miss" % (key, thumb_sha))
+
+    # The reference is the small cover that won last time; re-checking it keeps a
+    # same-named track with a different cover (single vs album) from reusing it.
+    if os.path.exists(art_path) and os.path.exists(ref_path):
+        try:
+            d = difference(thumb, fingerprint(ref_path))
+        except (OSError, UnsupportedImage, zlib.error):
+            d = 1.0
+        if d < args.threshold:
+            os.utime(art_path)
+            os.utime(ref_path)
+            return {"status": "cached", "path": art_path, "difference": round(d, 4)}
+    if os.path.exists(miss_path) and time.time() - os.path.getmtime(miss_path) < MISS_TTL:
+        return {"status": "miss", "cached": True}
+
+    tried = []
+    for search in (search_itunes, search_deezer):
+        candidates = pick_candidates(search(args.artist, args.title), args.artist, args.title)
+        best = best_match(thumb, candidates)
+        tried += [{k: c.get(k) for k in ("source", "album", "difference")} for c in candidates]
+        if best and best["difference"] < args.threshold:
+            write_atomic(art_path, http_get(full_size_url(best, args.size)))
+            write_atomic(ref_path, best["small_png"])
+            prune(args.cache)
+            return {"status": "found", "path": art_path, "source": best["source"],
+                    "album": best["album"], "difference": best["difference"], "tried": tried}
+
+    open(miss_path, "w").close()
+    prune(args.cache)
+    return {"status": "miss", "tried": tried}
+
+
+def cmd_lookup(args):
+    try:
+        result = lookup(args)
+    except Exception as e:
+        result = {"status": "error", "reason": "%s: %s" % (type(e).__name__, e)}
+    print(json.dumps(result, ensure_ascii=False))
+
+
 def cmd_compare(args):
     reference = fingerprint(args.reference)
     for path in args.images:
@@ -266,6 +375,14 @@ def cmd_search(args):
 def main():
     parser = argparse.ArgumentParser(prog="duxart.py")
     sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("lookup")
+    p.add_argument("--thumb", required=True, help="the cover the player published (png)")
+    p.add_argument("--artist", required=True)
+    p.add_argument("--title", required=True)
+    p.add_argument("--cache", required=True)
+    p.add_argument("--size", type=int, default=1200)
+    p.add_argument("--threshold", type=float, default=THRESHOLD)
+    p.set_defaults(func=cmd_lookup)
     p = sub.add_parser("search")
     p.add_argument("--artist", required=True)
     p.add_argument("--title", required=True)
