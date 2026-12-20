@@ -1,0 +1,20 @@
+{
+    "id": "duxArt",
+    "name": "DuxArt",
+    "description": "High-resolution album artwork for DuxShell media players",
+    "version": "0.1.0",
+    "author": "jeffrto",
+    "type": "daemon",
+    "capabilities": ["daemon"],
+    "component": "./DuxArtDaemon.qml",
+    "settings": "./DuxArtSettings.qml",
+    "startupCheck": "./StartupCheck.qml",
+    "icon": "album",
+    "dependencies": ["python3"],
+    "requires_dms": ">=2.2.0",
+    "permissions": [
+        "settings_read",
+        "settings_write",
+        "process"
+    ]
+}
