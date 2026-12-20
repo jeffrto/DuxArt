@@ -29,7 +29,8 @@ import zlib
 USER_AGENT = "DuxArt/0.1 (+https://github.com/jeffrto/DuxArt)"
 HTTP_TIMEOUT = 10
 MAX_CANDIDATES = 8
-# Calibrated on real covers: same image ~0.07, other covers of the same work >= 0.16.
+DEEZER_MAX = 1200
+# First measurements: same cover ~0.07, other recordings of the same work >= 0.16.
 THRESHOLD = 0.12
 MISS_TTL = 7 * 86400
 PRUNE_AGE = 30 * 86400
@@ -85,7 +86,8 @@ def apple_art(url, size):
     return re.sub(r"/[^/]+$", "/%s" % size, url)
 
 
-# Deezer does the same with "<w>x<h>-000000-80-0-0.<ext>"; it caps at 1200.
+# Deezer does the same with "<w>x<h>-000000-80-0-0.<ext>"; its largest is 1200,
+# and asking for much more fails instead of being capped.
 def deezer_art(url, size):
     return re.sub(r"/\d+x\d+-[^/]+$", "/%s" % size, url)
 
@@ -265,6 +267,7 @@ def difference(a, b):
 def full_size_url(candidate, size):
     if candidate["source"] == "itunes":
         return apple_art(candidate["art"], "%dx%dbb.jpg" % (size, size))
+    size = min(size, DEEZER_MAX)
     return deezer_art(candidate["art"], "%dx%d-000000-80-0-0.jpg" % (size, size))
 
 
